@@ -1,4 +1,188 @@
-  - name: Build the APK
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Create the Android project
+        run: |
+          echo '{"name":"sheet-identifier","version":"1.0.0","private":true}' > package.json
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          mkdir -p www
+          cp index.html www/index.html
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.sheetidentifier.app",
+            "appName": "Sheet Identifier",
+            "webDir": "www"
+          }
+          EOF
+          npx cap add android
+
+      - name: Add native MIDI support
+        run: |
+          DIR=android/app/src/main/java/com/sheetidentifier/app
+          cat > $DIR/MainActivity.java <<'EOF'
+          package com.sheetidentifier.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(MidiPlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          EOF
+          cat > $DIR/MidiPlugin.java <<'EOF'
+          package com.sheetidentifier.app;
+
+          import android.content.Context;
+          import android.media.midi.MidiDevice;
+          import android.media.midi.MidiDeviceInfo;
+          import android.media.midi.MidiManager;
+          import android.media.midi.MidiOutputPort;
+          import android.media.midi.MidiReceiver;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          @CapacitorPlugin(name = "NativeMidi")
+          public class MidiPlugin extends Plugin {
+
+              private MidiManager manager;
+              private boolean watching = false;
+              private int generation = 0;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final List<MidiDevice> devices = new ArrayList<>();
+              private final List<MidiOutputPort> ports = new ArrayList<>();
+
+              @PluginMethod
+              public void start(PluginCall call) {
+                  if (Build.VERSION.SDK_INT < 23) {
+                      call.reject("This phone is too old for native MIDI.");
+                      return;
+                  }
+                  manager = (MidiManager) getContext().getSystemService(Context.MIDI_SERVICE);
+                  if (manager == null) {
+                      call.reject("This phone has no MIDI support.");
+                      return;
+                  }
+                  if (!watching) {
+                      watching = true;
+                      manager.registerDeviceCallback(new MidiManager.DeviceCallback() {
+                          @Override
+                          public void onDeviceAdded(MidiDeviceInfo info) { refresh(); }
+
+                          @Override
+                          public void onDeviceRemoved(MidiDeviceInfo info) { refresh(); }
+                      }, main);
+                  }
+                  refresh();
+                  call.resolve();
+              }
+
+              // Close everything and open every connected keyboard again.
+              private synchronized void refresh() {
+                  generation++;
+                  final int gen = generation;
+                  for (MidiOutputPort p : ports) { try { p.close(); } catch (Exception e) { } }
+                  for (MidiDevice d : devices) { try { d.close(); } catch (Exception e) { } }
+                  ports.clear();
+                  devices.clear();
+                  reportCount();
+                  for (MidiDeviceInfo info : manager.getDevices()) {
+                      if (info.getOutputPortCount() > 0) openDevice(info, gen);
+                  }
+              }
+
+              private void openDevice(final MidiDeviceInfo info, final int gen) {
+                  manager.openDevice(info, device -> {
+                      if (device == null) return;
+                      synchronized (MidiPlugin.this) {
+                          if (gen != generation) {
+                              try { device.close(); } catch (Exception e) { }
+                              return;
+                          }
+                          MidiOutputPort port = device.openOutputPort(0);
+                          if (port == null) {
+                              try { device.close(); } catch (Exception e) { }
+                              return;
+                          }
+                          devices.add(device);
+                          ports.add(port);
+                          port.connect(new MidiReceiver() {
+                              @Override
+                              public void onSend(byte[] data, int offset, int count, long timestamp) {
+                                  parse(data, offset, count);
+                              }
+                          });
+                          reportCount();
+                      }
+                  }, main);
+              }
+
+              // Pick note on and note off messages out of the raw MIDI bytes.
+              private void parse(byte[] data, int offset, int count) {
+                  int i = offset;
+                  int end = offset + count;
+                  while (i < end) {
+                      int status = data[i] & 0xFF;
+                      if (status < 0x80 || status >= 0xF0) { i++; continue; }
+                      int type = status & 0xF0;
+                      int length = (type == 0xC0 || type == 0xD0) ? 2 : 3;
+                      if ((type == 0x80 || type == 0x90) && i + 2 < end) {
+                          JSObject e = new JSObject();
+                          e.put("status", status);
+                          e.put("note", data[i + 1] & 0x7F);
+                          e.put("velocity", data[i + 2] & 0x7F);
+                          notifyListeners("midi", e);
+                      }
+                      i += length;
+                  }
+              }
+
+              private void reportCount() {
+                  JSObject e = new JSObject();
+                  e.put("count", ports.size());
+                  notifyListeners("devices", e);
+              }
+          }
+          EOF
+          sed -i 's#<application#<uses-feature android:name="android.software.midi" android:required="false" />\n    <uses-feature android:name="android.hardware.usb.host" android:required="false" />\n    <application#' android/app/src/main/AndroidManifest.xml
+          sed -i 's/minSdkVersion = 22/minSdkVersion = 23/' android/variables.gradle
+
+      - name: Build the APK
         run: |
           npx cap sync android
           cd android
