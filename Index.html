@@ -27,14 +27,9 @@
   h1 { margin: 0; font-size: 26px; font-weight: 400; text-transform: lowercase; }
   .led { width: 12px; height: 12px; border-radius: 50%; background: #333; border: 1px solid #555; }
   .led.live { background: var(--red); border-color: var(--red); box-shadow: 0 0 10px var(--red); }
-
-  .card {
-    background: var(--panel); border: 1px solid var(--line);
-    border-radius: 28px; padding: 16px; margin-bottom: 12px;
-  }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 28px; padding: 16px; margin-bottom: 12px; }
   .label { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 2px; margin-bottom: 8px; }
   #status { font-size: 13px; color: var(--dim); }
-
   .row { display: flex; gap: 10px; flex-wrap: wrap; }
   button {
     font-family: 'Space Mono', monospace; font-size: 14px;
@@ -45,26 +40,15 @@
   button.primary { background: var(--text); color: #000; }
   button.active { background: var(--red); border-color: var(--red); color: #fff; }
   button:active { transform: scale(0.97); }
-
-  #now {
-    font-size: 64px; line-height: 1; min-height: 64px;
-    color: var(--red); text-align: center; padding: 10px 0;
-  }
-
+  #now { font-size: 64px; line-height: 1; min-height: 64px; color: var(--red); text-align: center; padding: 10px 0; }
   .tempo { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
   #bpmLabel { font-size: 44px; line-height: 1; }
   .unit { font-size: 11px; color: var(--dim); letter-spacing: 2px; }
   input[type=range] { -webkit-appearance: none; width: 100%; height: 2px; background: var(--line); outline: none; margin: 18px 0; }
-  input[type=range]::-webkit-slider-thumb {
-    -webkit-appearance: none; width: 22px; height: 22px; border-radius: 50%;
-    background: var(--text); border: 0;
-  }
-  input[type=range]::-moz-range-thumb { width: 22px; height: 22px; border-radius: 50%; background: var(--text); border: 0; }
-
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; border-radius: 50%; background: var(--text); border: 0; }
   #beats { display: flex; gap: 10px; }
   .beat { width: 14px; height: 14px; border-radius: 50%; border: 1px solid var(--dim); }
   .beat.on { background: var(--red); border-color: var(--red); box-shadow: 0 0 8px var(--red); }
-
   canvas { width: 100%; display: block; border-radius: 18px; background: #000; }
 </style>
 </head>
@@ -108,7 +92,6 @@
 // ---------- Note helpers ----------
 const NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
 function noteName(m) { return NAMES[m % 12] + (Math.floor(m / 12) - 1); }
-
 const STEP_OF = [0,0,1,1,2,3,3,4,4,5,5,6];
 function diatonic(m) { return Math.floor(m / 12) * 7 + STEP_OF[m % 12]; }
 function isSharp(m) { return [1,3,6,8,10].includes(m % 12); }
@@ -124,9 +107,13 @@ const BASS_TOP_STEP = diatonic(57);
 const INK = '#f2f2f2';
 const DIM = '#5a5a5a';
 const RED = '#ff2a1f';
+const COLUMN = 60;          // space between columns
+const CHORD_WINDOW = 70;    // ms: keys pressed this close together form a chord
 
 let notes = [];
 let nextX = 130;
+let currentX = 130;
+let chordStart = 0;
 
 function yFor(midi) {
   const d = diatonic(midi);
@@ -149,142 +136,93 @@ function drawStaff() {
   ctx.font = '64px serif';
   ctx.fillText('\u{1D11E}', 28, TREBLE_TOP + 4 * GAP + 6);
   ctx.fillText('\u{1D122}', 28, BASS_TOP + 3 * GAP + 4);
-  drawChords();
-}
 
-// Group notes by column, then draw each chord on its own.
-function drawChords() {
   const cols = {};
   notes.forEach(n => { (cols[n.x] = cols[n.x] || []).push(n); });
-  Object.keys(cols).forEach(x => drawChord(Number(x), cols[x]));
+  Object.keys(cols).forEach(x => {
+    const group = cols[x];
+    const high = group.filter(n => n.midi >= 60);
+    const low = group.filter(n => n.midi < 60);
+    if (high.length) drawPart(Number(x), high);
+    if (low.length) drawPart(Number(x), low);
+  });
 }
 
-function drawChord(x, group) {
-  // Treble and bass parts of a chord are engraved separately.
-  const treble = group.filter(n => n.midi >= 60);
-  const bass = group.filter(n => n.midi < 60);
-  [treble, bass].forEach(part => { if (part.length) drawPart(x, part); });
-}
-
+// Draw one chord (or single note) on one staff.
 function drawPart(x, part) {
   part.sort((a, b) => a.midi - b.midi);
   const top = staffTopFor(part[0].midi);
   const bottom = top + 4 * GAP;
   const mid = top + 2 * GAP;
-
-  // Work out which heads must sit to the right of the stem.
-  // Walking up from the lowest note, a note one step above the last
-  // (and not already shifted) is moved to the right side.
-  let prevStep = null, prevShifted = false;
-  part.forEach(n => {
-    const step = diatonic(n.midi);
-    n.shift = (prevStep !== null && step - prevStep === 1 && !prevShifted);
-    prevShifted = n.shift;
-    prevStep = step;
-  });
+  const HEAD = 9;
 
   const ys = part.map(n => yFor(n.midi));
-  const lowY = Math.max(...ys);   // lowest note on screen
-  const highY = Math.min(...ys);  // highest note on screen
-  const avg = (lowY + highY) / 2;
-  const stemUp = avg > mid;        // stem up when the chord sits low
-  const stemX = stemUp ? x + 8 : x - 8;
+  const lowY = Math.max(...ys);
+  const highY = Math.min(...ys);
+  const stemUp = (lowY + highY) / 2 > mid;
 
-  // Ledger lines across the whole chord.
+  // Notes a step apart would overlap, so every other one moves sideways.
+  part.forEach(n => { n.shift = false; });
+  const order = stemUp ? part : part.slice().reverse();
+  let prev = null;
+  order.forEach(n => {
+    if (prev && Math.abs(diatonic(n.midi) - diatonic(prev.midi)) <= 1 && !prev.shift) n.shift = true;
+    prev = n;
+  });
+  const anyShift = part.some(n => n.shift);
+
+  // Ledger lines.
+  const half = anyShift ? 26 : 15;
   ctx.strokeStyle = INK; ctx.lineWidth = 1.5;
-  const ledger = y => { ctx.beginPath(); ctx.moveTo(x - 18, y); ctx.lineTo(x + 18, y); ctx.stroke(); };
-  if (highY < top) for (let ly = top - GAP; ly >= highY - 1; ly -= GAP) ledger(ly);
-  if (lowY > bottom) for (let ly = bottom + GAP; ly <= lowY + 1; ly += GAP) ledger(ly);
-  if (part.some(n => n.midi === 60)) ledger(yFor(60));
+  const ledger = y => { ctx.beginPath(); ctx.moveTo(x - half, y); ctx.lineTo(x + half, y); ctx.stroke(); };
+  for (let ly = top - GAP; ly >= highY - 1; ly -= GAP) ledger(ly);
+  for (let ly = bottom + GAP; ly <= lowY + 1; ly += GAP) ledger(ly);
 
-  // One stem for the whole chord.
-  const held = part.some(n => n.held);
-  ctx.strokeStyle = held ? RED : INK;
+  // One shared stem.
+  const stemX = stemUp ? x + HEAD : x - HEAD;
+  ctx.strokeStyle = part.some(n => n.held) ? RED : INK;
   ctx.beginPath();
-  if (stemUp) { ctx.moveTo(stemX + (hasShift(part) ? 17 : 0), lowY); ctx.lineTo(stemX + (hasShift(part) ? 17 : 0), highY - 40); }
-  else { ctx.moveTo(stemX, highY); ctx.lineTo(stemX, lowY + 40); }
+  if (stemUp) { ctx.moveTo(stemX, lowY); ctx.lineTo(stemX, highY - 42); }
+  else { ctx.moveTo(stemX, highY); ctx.lineTo(stemX, lowY + 42); }
   ctx.stroke();
 
   // Note heads.
   part.forEach(n => {
-    const y = yFor(n.midi);
-    const hx = n.shift ? (stemUp ? x + 17 : x - 17) : x;
+    const hx = n.shift ? x + (stemUp ? 2 * HEAD : -2 * HEAD) : x;
     ctx.fillStyle = n.held ? RED : INK;
     ctx.beginPath();
-    ctx.ellipse(hx, y, 9, 7, -0.3, 0, Math.PI * 2);
+    ctx.ellipse(hx, yFor(n.midi), HEAD, 7, -0.3, 0, Math.PI * 2);
     ctx.fill();
   });
 
-  // Sharps, stepped out to the left so they never sit on each other.
-  let lastSharpY = -999, slot = 0;
+  // Sharps, stepped out to the left so they do not sit on each other.
+  const leftEdge = x - HEAD - (anyShift && !stemUp ? 2 * HEAD : 0);
+  let lastY = null, slot = 0;
   part.slice().reverse().forEach(n => {
     if (!isSharp(n.midi)) return;
     const y = yFor(n.midi);
-    if (Math.abs(y - lastSharpY) < 24) slot++; else slot = 0;
-    lastSharpY = y;
+    slot = (lastY !== null && Math.abs(y - lastY) < 24) ? slot + 1 : 0;
+    lastY = y;
     ctx.fillStyle = n.held ? RED : INK;
     ctx.font = '26px serif';
-    ctx.fillText('\u266F', x - 34 - slot * 16, y + 9);
+    ctx.fillText('\u266F', leftEdge - 16 - slot * 14, y + 9);
   });
 }
 
-function hasShift(part) { return part.some(n => n.shift) && true; }
-
-function drawNote(n) {
-  const y = yFor(n.midi);
-  const top = staffTopFor(n.midi);
-  const bottom = top + 4 * GAP;
-  const color = n.held ? RED : INK;
-  ctx.strokeStyle = INK; ctx.lineWidth = 1.5;
-  if (y < top) {
-    for (let ly = top - GAP; ly >= y - 1; ly -= GAP) {
-      ctx.beginPath(); ctx.moveTo(n.x - 14, ly); ctx.lineTo(n.x + 14, ly); ctx.stroke();
-    }
-  }
-  if (y > bottom) {
-    for (let ly = bottom + GAP; ly <= y + 1; ly += GAP) {
-      ctx.beginPath(); ctx.moveTo(n.x - 14, ly); ctx.lineTo(n.x + 14, ly); ctx.stroke();
-    }
-  }
-  if (n.midi === 60) {
-    ctx.beginPath(); ctx.moveTo(n.x - 14, y); ctx.lineTo(n.x + 14, y); ctx.stroke();
-  }
-  ctx.fillStyle = color;
-  ctx.strokeStyle = color;
-  ctx.beginPath();
-  ctx.ellipse(n.x, y, 9, 7, -0.3, 0, Math.PI * 2);
-  ctx.fill();
-  const mid = top + 2 * GAP;
-  ctx.beginPath();
-  if (y > mid) { ctx.moveTo(n.x + 8, y); ctx.lineTo(n.x + 8, y - 44); }
-  else { ctx.moveTo(n.x - 8, y); ctx.lineTo(n.x - 8, y + 44); }
-  ctx.stroke();
-  if (isSharp(n.midi)) {
-    ctx.fillStyle = color;
-    ctx.font = '26px serif';
-    ctx.fillText('\u266F', n.x - 32, y + 9);
-  }
-}
-
-// Notes pressed within this many milliseconds share one column (a chord).
-const CHORD_WINDOW = 80;
-let lastNoteTime = 0;
-let currentX = 130;
-
 function addNote(midi) {
   const now = performance.now();
-  const sameChord = (now - lastNoteTime) <= CHORD_WINDOW && notes.length > 0;
+  const sameChord = notes.length > 0 && (now - chordStart) <= CHORD_WINDOW;
   if (!sameChord) {
-    if (nextX > canvas.width - 40) { notes = []; nextX = 130; }
+    if (nextX > canvas.width - 60) { notes = []; nextX = 130; }
     currentX = nextX;
-    nextX += 56;
+    nextX += COLUMN;
+    chordStart = now;
   }
-  lastNoteTime = now;
-  // Ignore a key that is already held in this column.
   if (notes.some(n => n.x === currentX && n.midi === midi && n.held)) return;
-  notes.push({ midi, x: currentX, held: true });
+  notes.push({ midi, x: currentX, held: true, shift: false });
   drawStaff();
 }
+
 function releaseNote(midi) {
   for (let i = notes.length - 1; i >= 0; i--) {
     if (notes[i].midi === midi && notes[i].held) { notes[i].held = false; break; }
@@ -298,7 +236,7 @@ const nowEl = document.getElementById('now');
 const ledEl = document.getElementById('led');
 
 function onMidi(e) {
-  const [status, note, vel] = e.data;
+  const status = e.data[0], note = e.data[1], vel = e.data[2];
   const cmd = status & 0xf0;
   if (cmd === 0x90 && vel > 0) {
     nowEl.textContent = noteName(note);
@@ -308,25 +246,50 @@ function onMidi(e) {
   }
 }
 
-function hookInputs(access) {
-  let count = 0;
-  access.inputs.forEach(input => { input.onmidimessage = onMidi; count++; });
+function showDevices(count) {
   ledEl.classList.toggle('live', count > 0);
-  statusEl.textContent = count
-    ? 'Connected: ' + count + ' MIDI input(s). Play something.'
-    : 'No MIDI keyboard found. Check the cable.';
+  statusEl.textContent = count > 0
+    ? 'Connected: ' + count + ' MIDI keyboard(s). Play something.'
+    : 'No keyboard found. Plug it in with the USB cable.';
 }
 
+let nativeReady = false;
+
 document.getElementById('start').onclick = async () => {
+  audioCtx();
+  const cap = window.Capacitor;
+
+  // Inside the Android app: read MIDI through Android itself.
+  if (cap && cap.isNativePlatform && cap.isNativePlatform()) {
+    try {
+      const NativeMidi = cap.registerPlugin('NativeMidi');
+      if (!nativeReady) {
+        nativeReady = true;
+        await NativeMidi.addListener('midi', e => onMidi({ data: [e.status, e.note, e.velocity] }));
+        await NativeMidi.addListener('devices', e => showDevices(e.count));
+      }
+      statusEl.textContent = 'Looking for a keyboard...';
+      await NativeMidi.start();
+    } catch (err) {
+      statusEl.textContent = 'MIDI error: ' + (err && err.message ? err.message : err);
+    }
+    return;
+  }
+
+  // In Chrome: use Web MIDI.
   if (!navigator.requestMIDIAccess) {
-    statusEl.textContent = 'No MIDI support here. Use Chrome on Android.';
+    statusEl.textContent = 'No MIDI support here. Use the app or Chrome on Android.';
     return;
   }
   try {
     const access = await navigator.requestMIDIAccess();
-    hookInputs(access);
-    access.onstatechange = () => hookInputs(access);
-    audioCtx();
+    const hook = () => {
+      let count = 0;
+      access.inputs.forEach(input => { input.onmidimessage = onMidi; count++; });
+      showDevices(count);
+    };
+    hook();
+    access.onstatechange = hook;
   } catch (err) {
     statusEl.textContent = 'MIDI permission denied: ' + err.message;
   }
